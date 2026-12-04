@@ -700,6 +700,7 @@ def _build_plan_for_resume_turn(
     shell_calls: list[ToolRunShellCall],
     custom_tool_calls: list[ToolRunCustom],
     apply_patch_calls: list[ToolRunApplyPatchCall],
+    local_shell_calls: list[ToolRunLocalShellCall] | None = None,
 ) -> ToolExecutionPlan:
     """Build a ToolExecutionPlan for a resumed turn."""
     mcp_requests_with_callback, approved_mcp_responses = _collect_mcp_approval_plan(
@@ -716,7 +717,7 @@ def _build_plan_for_resume_turn(
         custom_tool_calls=custom_tool_calls,
         shell_calls=shell_calls,
         apply_patch_calls=apply_patch_calls,
-        local_shell_calls=[],
+        local_shell_calls=list(local_shell_calls) if local_shell_calls is not None else [],
         pending_interruptions=pending_interruptions,
         approved_mcp_responses=approved_mcp_responses,
         mcp_requests_with_callback=list(mcp_requests_with_callback),

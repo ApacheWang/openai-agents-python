@@ -24,6 +24,7 @@ from agents import (
     RunHooks,
     Runner,
     UserError,
+    function_tool,
 )
 from agents.items import ToolCallOutputItem
 from agents.run_internal.run_loop import LocalShellAction, ToolRunLocalShellCall
@@ -31,7 +32,7 @@ from agents.run_state import RunState
 from agents.testing import ScriptedModel
 from tests.model_test_helpers import get_response_obj
 
-from .test_responses import get_text_message
+from .test_responses import get_function_tool_call, get_text_message
 
 
 class RecordingLocalShellExecutor:
@@ -347,3 +348,114 @@ async def test_run_state_preserves_official_local_shell_original_input(
 
     restored_state = await RunState.from_json(agent, serialized)
     assert restored_state.to_json()["original_input"] == [original_input]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed_resume", [False, True])
+async def test_resume_executes_pending_local_shell_call_after_server_accepted_failure(
+    streamed_resume: bool,
+) -> None:
+    executor = RecordingLocalShellExecutor(output="shell-ok")
+
+    @function_tool
+    def ping() -> str:
+        return "pong"
+
+    class FailOnLlmEnd(RunHooks[Any]):
+        async def on_llm_end(
+            self,
+            _context: RunContextWrapper[Any],
+            _agent: Agent[Any],
+            _response: Any,
+        ) -> None:
+            raise RuntimeError("transient hook failure")
+
+    model = ScriptedModel()
+    model.enqueue([get_function_tool_call("ping", "{}", call_id="call_ping")])
+    agent = Agent(name="shell-agent", model=model, tools=[ping, LocalShellTool(executor=executor)])
+
+    streamed = Runner.run_streamed(agent, "init", auto_previous_response_id=True)
+    async for event in streamed.stream_events():
+        if event.type == "run_item_stream_event" and event.name == "tool_output":
+            streamed.cancel(mode="after_turn")
+
+    state = streamed.to_state()
+    state.add_input("run ls")
+
+    local_shell_call = LocalShellCall(
+        id="lsh_resume",
+        call_id="call_lsh_resume",
+        status="completed",
+        type="local_shell_call",
+        action=LocalShellCallAction(command=["ls"], env={}, type="exec"),
+    )
+    model.enqueue([local_shell_call])
+
+    with pytest.raises(RuntimeError, match="transient hook failure"):
+        await Runner.run(agent, state, hooks=FailOnLlmEnd())
+
+    assert executor.calls == []
+    restored_state = await RunState.from_json(agent, state.to_json())
+    model.enqueue([get_text_message("done")])
+
+    if streamed_resume:
+        resumed_stream = Runner.run_streamed(agent, restored_state)
+        async for _event in resumed_stream.stream_events():
+            pass
+        final_output = resumed_stream.final_output
+    else:
+        resumed = await Runner.run(agent, restored_state)
+        final_output = resumed.final_output
+
+    assert final_output == "done"
+    assert [req.data.call_id for req in executor.calls] == ["call_lsh_resume"]
+    assert model.calls[-1].input == [
+        {
+            "type": "local_shell_call_output",
+            "call_id": "call_lsh_resume",
+            "output": "shell-ok",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resume_skips_already_completed_local_shell_call_on_sibling_approval() -> None:
+    executor = RecordingLocalShellExecutor(output="shell-once")
+
+    @function_tool(needs_approval=True)
+    def approve_me() -> str:
+        return "approved"
+
+    model = ScriptedModel()
+    local_shell_call = LocalShellCall(
+        id="lsh_once",
+        call_id="call_lsh_once",
+        status="completed",
+        type="local_shell_call",
+        action=LocalShellCallAction(command=["pwd"], env={}, type="exec"),
+    )
+    model.enqueue(
+        [
+            get_function_tool_call("approve_me", "{}", call_id="call_approve"),
+            local_shell_call,
+        ]
+    )
+    agent = Agent(
+        name="shell-agent",
+        model=model,
+        tools=[approve_me, LocalShellTool(executor=executor)],
+    )
+
+    interrupted = await Runner.run(agent, "run both")
+    assert len(interrupted.interruptions) == 1
+    assert [req.data.call_id for req in executor.calls] == ["call_lsh_once"]
+
+    state = interrupted.to_state()
+    for interruption in interrupted.interruptions:
+        state.approve(interruption)
+    restored_state = await RunState.from_json(agent, state.to_json())
+    model.enqueue([get_text_message("done")])
+
+    resumed = await Runner.run(agent, restored_state)
+    assert resumed.final_output == "done"
+    assert [req.data.call_id for req in executor.calls] == ["call_lsh_once"]

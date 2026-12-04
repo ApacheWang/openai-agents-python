@@ -1645,6 +1645,12 @@ async def resolve_interrupted_turn(
             raise ModelBehaviorError("Computer action is missing call_id.")
         return call_id
 
+    def _local_shell_call_id_from_run(run: ToolRunLocalShellCall) -> str:
+        call_id = extract_tool_call_id(run.tool_call)
+        if not call_id:
+            raise ModelBehaviorError("Local shell call is missing call_id.")
+        return call_id
+
     def _shell_tool_name(run: ToolRunShellCall) -> str:
         return run.shell_tool.name
 
@@ -1774,6 +1780,9 @@ async def resolve_interrupted_turn(
 
     def _computer_output_exists(call_id: str) -> bool:
         return _has_output_item(call_id, "computer_call_output")
+
+    def _local_shell_output_exists(call_id: str) -> bool:
+        return _has_output_item(call_id, "local_shell_call_output")
 
     def _nested_interruptions_status(
         nested_run_result: Any,
@@ -2755,6 +2764,13 @@ async def resolve_interrupted_turn(
             continue
         pending_computer_actions.append(action)
 
+    pending_local_shell_calls: list[ToolRunLocalShellCall] = []
+    for local_shell_call in processed_response.local_shell_calls:
+        call_id = _local_shell_call_id_from_run(local_shell_call)
+        if _local_shell_output_exists(call_id):
+            continue
+        pending_local_shell_calls.append(local_shell_call)
+
     approved_shell_calls, rejected_shell_results = await _collect_runs_by_approval(
         processed_response.shell_calls,
         call_id_extractor=_shell_call_id_from_run,
@@ -2806,6 +2822,7 @@ async def resolve_interrupted_turn(
         custom_tool_calls=approved_custom_tool_calls,
         shell_calls=approved_shell_calls,
         apply_patch_calls=approved_apply_patch_calls,
+        local_shell_calls=pending_local_shell_calls,
     )
     missing_output_items = await _build_tool_not_found_output_items(
         agent=public_agent,
@@ -2900,7 +2917,7 @@ async def resolve_interrupted_turn(
             custom_tool_results,
             shell_results,
             apply_patch_results,
-            _local_shell_results,
+            local_shell_results,
         ) = await _execute_tool_plan(
             plan=plan,
             bindings=bindings,
@@ -2970,7 +2987,7 @@ async def resolve_interrupted_turn(
         custom_tool_results=custom_tool_results,
         shell_results=shell_results,
         apply_patch_results=apply_patch_results,
-        local_shell_results=[],
+        local_shell_results=local_shell_results,
     ):
         append_if_new(item)
     for pending_item in pending_interruptions:
